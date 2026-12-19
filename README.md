@@ -13,25 +13,25 @@ A model that never returns a verdict cannot invent one.
 
 ## The split, in detail
 
-**1. Freeze (`register_policy`)** — the policy text is stored together with its
+**1. Freeze (`register_policy`)**: the policy text is stored together with its
 SHA-256. The hash is recomputed from the supplied bytes, so a caller cannot register
 text under a fingerprint that belongs to a different document. From that point the
 bytes live in contract storage: no later edit, no swapped URL, no silent drift.
 
-**2. Interpret (`interpret_policy`)** — the leader reads the frozen bytes and proposes
+**2. Interpret (`interpret_policy`)**: the leader reads the frozen bytes and proposes
 a *restricted rule profile*: mode, channels, categories, window in days, condition and
 packaging requirements, refund percentage, and one quote per rule. Every validator
 re-derives that profile from the same frozen bytes and rejects the leader unless the
 substantive fields match, the mode is re-derived identically, and each quote actually
-appears in the document. No agreement means no state change — the reading stays
+appears in the document. No agreement means no state change: the reading stays
 unset and claims come back `UNCLEAR`.
 
-**3. Attest (`confirm_source`)** — optional provenance upgrade. Re-fetches the
+**3. Attest (`confirm_source`)**: optional provenance upgrade. Re-fetches the
 registered `source_url` under consensus and only accepts an exact hash match against
 the registered fingerprint. This widens nothing; it records that the public copy of
 the document still hashes to the same bytes as the frozen copy.
 
-**4. Adjudicate (`check_claim`)** — pure Python. Compares declared order facts against
+**4. Adjudicate (`check_claim`)**: pure Python. Compares declared order facts against
 the stored profile and returns an outcome, a refund percentage, and the name of the
 rule that decided it. The model never sees a claim.
 
@@ -39,6 +39,37 @@ The useful property is auditability: for any claim you can point at the sentence
 produced the rule and at the line of code that applied it.
 
 ---
+
+## The final-sale rule: three cases, not one boolean
+
+"Final sale" is not one rule. A merchant policy uses it in three different senses, and
+the contract has to keep them apart because they produce different outcomes:
+
+| What the document says | `final_sale_rule` | What the contract does |
+| --- | --- | --- |
+| final-sale items cannot be returned at all | `NOT_RETURNABLE` | denies, `decided_by` = `FINAL_SALE` |
+| final-sale items can be returned, the time limit does not apply | `EXEMPT_FROM_DEADLINE` | approves a late claim, `decided_by` = `FINAL_SALE_EXEMPT` |
+| final-sale items follow the ordinary time limit | `SAME_DEADLINE` | applies the ordinary window, `decided_by` = `RETURN_WINDOW` |
+| the document never settles which one it is | `UNSTATED` | returns `UNCLEAR`, `decided_by` = `FINAL_SALE_UNDETERMINED` |
+
+The first deployment carried a single boolean, `final_sale_counted_in_window`, and read
+false as "not returnable". That collapsed the middle two rows into one, so a policy that
+only removed the deadline, like the Northline fixture, denied every final-sale claim
+instead of approving a late one. This build fixes it in four places:
+
+* the profile field is `final_sale_rule`, a four state name, and the interpretation
+  prompt asks for one of the four names and spells out the difference,
+* a boolean answer, or any token outside the four names, is refused when the profile is
+  validated rather than coerced, so the ambiguity cannot be stored in state,
+* validators compare `final_sale_rule` as a substantive field, so a reader that saw
+  "exempt from the deadline" never validates a reader that saw "not returnable",
+* `UNSTATED` is a value rather than a guess: a final-sale claim on such a policy returns
+  `UNCLEAR` with `FINAL_SALE_UNDETERMINED`, while ordinary claims on the same policy are
+  still decided normally.
+
+The exemption covers the deadline only. Receipt, packaging, condition and category still
+decide a claim on an exempt final-sale item, and the regression tests assert exactly
+that.
 
 ## Contract surface
 
@@ -65,10 +96,8 @@ produced the rule and at the line of code that applied it.
 
 ### Two independent state axes
 
-```
-policy_provenance : FROZEN | LIVE_VERIFIED
-policy_reading    : ""     | ACTIVE | UNSUPPORTED
-```
+    policy_provenance : FROZEN | LIVE_VERIFIED
+    policy_reading    : ""     | ACTIVE | UNSUPPORTED
 
 Provenance says *where the bytes came from*. Reading says *whether the rules could be
 extracted*. They are deliberately separate: a document can be perfectly attested and
@@ -76,11 +105,9 @@ still unreadable, and a readable document can be attested later.
 
 ### Enumerations accepted by `check_claim`
 
-```
-channel   : ONLINE | STORE | MARKETPLACE
-category  : GENERAL | ELECTRONICS | APPAREL | FURNITURE | CONSUMABLE | CUSTOM
-condition : UNOPENED | OPENED | USED | DAMAGED
-```
+    channel   : ONLINE | STORE | MARKETPLACE
+    category  : GENERAL | ELECTRONICS | APPAREL | FURNITURE | CONSUMABLE | CUSTOM
+    condition : UNOPENED | OPENED | USED | DAMAGED
 
 `days_since_delivery` is an integer from 0 to 3650. Any string outside these lists is
 rejected with `UserError` before anything is stored.
@@ -92,54 +119,59 @@ rejected with `UserError` before anything is stored.
 interpreted, or only grants returns through a merchant exception.
 
 `decided_by` is one of `CHANNEL`, `CATEGORY`, `PROOF_OF_PURCHASE`, `PACKAGING`,
-`FINAL_SALE`, `CONDITION`, `RETURN_WINDOW`, `SPECIAL_ORDER`, `POLICY_UNSUPPORTED`,
-`POLICY_NOT_INTERPRETED`.
+`FINAL_SALE`, `FINAL_SALE_EXEMPT`, `FINAL_SALE_UNDETERMINED`, `CONDITION`,
+`RETURN_WINDOW`, `SPECIAL_ORDER`, `POLICY_UNSUPPORTED`, `POLICY_NOT_INTERPRETED`.
 
 ---
 
 ## Files
 
-```
-contracts/return_window.py            the contract (948 lines)
-fixtures/northline_return_policy.txt  sample policy, 438 bytes, single line
-tests/direct/test_return_window.py    59 direct tests
-requirements.txt                      pinned toolchain
-```
+    contracts/return_window.py                        the contract
+    tests/direct/test_return_window.py                89 direct tests
+    fixtures/northline_return_policy.txt              30 day limit, final sale exempt from it
+    fixtures/final_sale_prohibited.txt                final sale not returnable at all
+    fixtures/final_sale_same_deadline.txt             final sale follows the ordinary limit
+    fixtures/final_sale_unstated.txt                   final sale never mentioned
+    requirements.txt                                  pinned toolchain
 
-The sample fixture matters: its SHA-256 is
-`39ca0c8d2e37660feb315cb9d6eb425903b04fdcaff20bb42e79fc4b1fd4b824`. The contract
-tolerates a trailing newline when the same text arrives from an editor that appends
-one, so the fingerprint stays stable across copy-paste.
+Every fixture is a single line, so it survives copy and paste into any form, and each
+one is the document used for the on-chain regression claims below. Their SHA-256
+digests, computed over the text as pasted with no trailing newline, are pinned in the
+test suite:
+
+| Fixture | SHA-256 |
+| --- | --- |
+| `northline_return_policy.txt` | `39ca0c8d2e37660feb315cb9d6eb425903b04fdcaff20bb42e79fc4b1fd4b824` |
+| `final_sale_prohibited.txt` | `b3a4bb41c636bc6febd1359ef241d78093d26389f1fe86442b54ddc5041e332c` |
+| `final_sale_same_deadline.txt` | `d7c6a79db9f77d19d88c4e99702a6edac232b8aae3114bde35f68f90f4631e5c` |
+| `final_sale_unstated.txt` | `eb381eb4926f026a6f61e1d0ed817edb9ac9bc04b211cff1017f3caec45a2792` |
+
+The contract tolerates a trailing newline when the same text arrives from an editor
+that appends one, so the fingerprint stays stable across copy-paste.
 
 Try it yourself:
 
-```bash
-python3 -c "import hashlib; print(hashlib.sha256(open('fixtures/northline_return_policy.txt','rb').read()).hexdigest())"
-```
+    python3 -c "import hashlib; print(hashlib.sha256(open('fixtures/final_sale_prohibited.txt','rb').read().rstrip(b'\n')).hexdigest())"
 
 ---
 
 ## Running the tests
 
-```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
-pytest tests/direct/ -q
-```
+    python3 -m venv .venv && . .venv/bin/activate
+    pip install -r requirements.txt
+    pytest tests/direct/ -q
 
-Expected: `59 passed`. The suite installs cleanly in a fresh virtualenv with the
-pinned versions and needs no API key and no network access — the model and the web
-are mocked by `genlayer-test`.
+Expected: `89 passed`. The suite installs cleanly in a fresh virtualenv with the
+pinned versions and needs no API key and no network access, because the model and the
+web are mocked by `genlayer-test`.
 
 Lint and schema check:
 
-```bash
-genvm-lint check contracts/return_window.py
-```
+    genvm-lint check contracts/return_window.py
 
 Expected: `Lint passed (3 checks)`, `Validation passed`, `Methods: 9 (5 view, 4 write)`.
 
-### What the 59 tests cover
+### What the 89 tests cover
 
 *Registration (no model):* hash verification, rejection of a hash that does not match
 the text, short text, malformed hash, non-HTTPS source, duplicate ids, unknown ids,
@@ -148,13 +180,27 @@ and the frozen-text guarantee including trailing-newline tolerance.
 *Interpretation (mocked model):* an ACTIVE reading with the expected profile, the
 retry cap, rejection of a second interpretation, an UNSUPPORTED reading for a policy
 with no checkable rule, and the rule that the nondeterministic block only ever sees
-plain strings — never contract storage objects.
+plain strings, never contract storage objects.
 
 *Adjudication (no model at all):* every denial rule in isolation (`CHANNEL`,
 `CATEGORY`, `PROOF_OF_PURCHASE`, `PACKAGING`, `FINAL_SALE`, `CONDITION`,
 `RETURN_WINDOW`), the approval path with its percentage, `UNCLEAR` before
 interpretation, `SPECIAL_ORDER` handling, `explain_claim` parity with `check_claim`,
 and fact validation for ids, enums, ranges, and boolean typing.
+
+*Final-sale regression (the review of the first deployment):* prohibited final-sale
+returns denied at five days and at two hundred days, a final-sale return under the
+ordinary deadline approved inside the window and denied after it, an exempt final-sale
+return approved at two hundred days with `FINAL_SALE_EXEMPT` while receipt and
+condition still deny it, an unstated policy returning `UNCLEAR` for a final-sale claim
+and approving an ordinary claim on the same policy, the four named states and their
+common phrasings accepted, a boolean or an off-schema token refused, the old boolean
+field refused, `explain_claim` matching `check_claim`, and a validator rejecting both a
+leader that reads `NOT_RETURNABLE` and one that reads `SAME_DEADLINE` when the agreed
+reading is `EXEMPT_FROM_DEADLINE`.
+
+*Fixtures (no model):* each demo fixture is one line and hashes to the pinned digest,
+and each one registers and freezes with that hash.
 
 *Validators and provenance (mocked web):* agreement and disagreement between leader
 and validator profiles, a leader that quotes evidence absent from the document,
@@ -181,27 +227,54 @@ becomes `UNSUPPORTED` rather than a guess.
 
 ## Live deployment (Studionet)
 
-Contract: `0xA56508de88671982c89edE3ed4a5EA593Fd9CB9F`
+Contract: `0x8F5deAD6858398FBa61D079Cd226E4680F984165`
 
-| Step | Transaction | Result |
-| --- | --- | --- |
-| deploy | `0x2223f2f9…d7cc` | contract created, deployed code matches this repo |
-| `register_policy` | `0x820f107f…95554` | policy `northline-2026-v3`, `FROZEN` |
-| `interpret_policy` | `0xfa0bc6a0…30d27` | `ACTIVE`, three grounded quotes |
-| `check_claim` approved | `0x0cc34dff…` | `REFUND_APPROVED`, `RETURN_WINDOW`, 85% |
-| `check_claim` late return (45 days) | `0x7390220b…` | `REFUND_DENIED`, `RETURN_WINDOW`, 0% |
-| `check_claim` consumable | `0x9be400f6…` | `REFUND_DENIED`, `CATEGORY`, 0% |
-| `check_claim` no receipt | `0x45f551bc…` | `REFUND_DENIED`, `PROOF_OF_PURCHASE`, 0% |
-| `check_claim` opened box | `0x5406f8e5…` | `REFUND_DENIED`, `CONDITION`, 0% |
-| `check_claim` marketplace | `0xc884923e…` | `REFUND_DENIED`, `CHANNEL`, 0% |
+This is the corrected build that answers the review of the first deployment. Deployment
+transaction
+`0xa6a5617e7fda15a838a63d7c768508a34340deefd8c78b39fcf9c2fbc6795227`
+finished `FINALIZED` with `MAJORITY_AGREE`, leader `SUCCESS`, and the deployed code
+matches this repository line for line after normalising the line endings the Studio
+editor writes.
 
-All nine were accepted with successful execution; full hashes are on the
-[Studionet explorer](https://explorer-studio.genlayer.com/).
+### Four policies, one per final-sale reading
 
-Interpreted profile for `northline-2026-v3`: mode `REFUND_PERCENT`, channels
-`ONLINE`/`STORE`, eligible `APPAREL`/`ELECTRONICS`/`FURNITURE`/`GENERAL`, excluded
-`CONSUMABLE`/`CUSTOM`, window 30 days, conditions `UNOPENED`, packaging and receipt
-required, final sale counted in the window, refund 85%, restocking fee 15%.
+| Policy | The sentence that matters | Rule the contract stored | Register | Interpret |
+| --- | --- | --- | --- | --- |
+| `final-exempt` | "Final-sale items are not covered by the 30-day limit." | `EXEMPT_FROM_DEADLINE` | `0xe1dec079…54e9` | `0x2c88cd3c…542b` |
+| `final-prohibited` | "Final-sale items are not returnable at all" | `NOT_RETURNABLE` | `0xa6a7ef19…ddf2` | `0x36d095a5…4936` |
+| `final-same` | "Final-sale items follow the standard 14-day return window" | `SAME_DEADLINE` | `0x83c4c739…bc44` | `0x6e4c2bf5…3eba` |
+| `final-unstated` | nothing at all about final sale | `UNSTATED` | `0x3bc31f18…ed96` | `0xae21bbbf…a2b1` |
+
+### Seven claims
+
+| Claim | Policy | Final sale | Days | Outcome | decided_by | Transaction |
+| --- | --- | --- | --- | --- | --- | --- |
+| `fs-exempt-late` | `final-exempt` | yes | 200 | `REFUND_APPROVED` 85% | `FINAL_SALE_EXEMPT` | `0x441aead4…292d` |
+| `fs-exempt-ordinary-late` | `final-exempt` | no | 45 | `REFUND_DENIED` 0% | `RETURN_WINDOW` | `0x11ec102b…b3d3` |
+| `fs-prohibited` | `final-prohibited` | yes | 5 | `REFUND_DENIED` 0% | `FINAL_SALE` | `0x5db3e9c7…3c16` |
+| `fs-same-inside` | `final-same` | yes | 10 | `REFUND_APPROVED` 100% | `RETURN_WINDOW` | `0x7ebe47ef…86ff` |
+| `fs-same-late` | `final-same` | yes | 45 | `REFUND_DENIED` 0% | `RETURN_WINDOW` | `0xc6603e91…07ac2` |
+| `fs-unstated` | `final-unstated` | yes | 10 | `UNCLEAR` 0% | `FINAL_SALE_UNDETERMINED` | `0x420821c7…85ec` |
+| `fs-unstated-ordinary` | `final-unstated` | no | 10 | `REFUND_APPROVED` 70% | `RETURN_WINDOW` | `0x83092ebb…efcfa` |
+
+Read the first two rows as a pair: the same policy and the same item type, and the day
+count is the only reason one is approved and the other denied. Read rows one and three
+as the pair the review asked for: same facts, opposite rules in the document, opposite
+outcomes in code, and neither outcome came from a model.
+
+### The disputed interpretation, kept in the record
+
+The first attempt to interpret `final-same` did not reach consensus. Three validators
+disagreed with the leader, so no reading was stored:
+`0x195c9c646dfb9598b77c1801b87700698aa082c6264b98c375f1a196d4b3429e`. The cause was
+the condition sentence, "opened items in complete condition are accepted", which one
+model read as `OPENED` alone and another as `OPENED` and `UNOPENED`. The retry in the
+table above was accepted with three agreeing validators and two idle, and the stored
+reading settled on `OPENED`. This is the behaviour the contract is supposed to have: an
+ambiguous sentence produces no state, not a guess.
+
+Every hash above is also at
+`https://explorer-studio.genlayer.com/tx/<hash>`.
 
 ---
 
