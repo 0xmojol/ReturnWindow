@@ -21,6 +21,22 @@ refund" is not an accountable answer. This contract splits the problem in two:
 The `FROZEN` -> `LIVE_VERIFIED` status is a provenance upgrade, not a trust upgrade:
 `confirm_source` re-fetches a public URL later and attests that the live bytes still
 hash to the registered fingerprint.
+
+The final-sale rule
+-------------------
+"Final sale" appears in merchant policies in three different senses, and they do not
+share an outcome. A policy can say final-sale items cannot be returned at all, or that
+they can be returned but the ordinary time limit does not apply to them, or simply
+apply the ordinary limit to them. An earlier version of this contract kept one boolean,
+`final_sale_counted_in_window`, and treated false as "not returnable", which silently
+denied every claim on a policy that only removed the deadline. The profile now carries
+`final_sale_rule` with four states, `SAME_DEADLINE`, `EXEMPT_FROM_DEADLINE`,
+`NOT_RETURNABLE` and `UNSTATED`, the prompt asks for one of those names, the validator
+compares the name, and `_adjudicate` has a separate branch for each: denial for
+`NOT_RETURNABLE`, a deadline-free approval for `EXEMPT_FROM_DEADLINE`, the ordinary
+window for `SAME_DEADLINE`, and `UNCLEAR` with decided_by `FINAL_SALE_UNDETERMINED` for
+`UNSTATED`, so a document that never settles the question leaves only the claims it
+affects undecided instead of guessing.
 """
 
 import hashlib
@@ -53,6 +69,23 @@ READING_NONE = ""
 READING_ACTIVE = "ACTIVE"
 READING_UNSUPPORTED = "UNSUPPORTED"
 MODEL_UNSUPPORTED = "UNSUPPORTED"
+
+# The final-sale treatment is a four state rule, not a boolean. A boolean used to
+# collapse "final-sale items cannot be returned at all" and "final-sale items are not
+# covered by the time limit" into a single false, so a policy that allowed a late
+# final-sale return was read identically to a policy that forbade the return, and every
+# final-sale claim was denied. The four states below are the only values the code acts
+# on, and the two that a boolean confuses are different rows in `_adjudicate`.
+FINAL_SALE_SAME_DEADLINE = "SAME_DEADLINE"
+FINAL_SALE_EXEMPT = "EXEMPT_FROM_DEADLINE"
+FINAL_SALE_NOT_RETURNABLE = "NOT_RETURNABLE"
+FINAL_SALE_UNSTATED = "UNSTATED"
+FINAL_SALE_RULES = (
+    FINAL_SALE_SAME_DEADLINE,
+    FINAL_SALE_EXEMPT,
+    FINAL_SALE_NOT_RETURNABLE,
+    FINAL_SALE_UNSTATED,
+)
 
 
 def _json(value) -> str:
@@ -170,6 +203,12 @@ CHANNEL_SYNONYMS = {
 }
 
 
+# A model sometimes wraps its answer in a code fence. The fence is written here with
+# a multiplication instead of three literal backticks so this source file can be
+# pasted into any editor or chat window that treats a run of backticks as formatting.
+FENCE = "`" * 3
+
+
 def _extract_json_object(text: str):
     """Pull the first balanced JSON object out of a model answer.
 
@@ -177,8 +216,8 @@ def _extract_json_object(text: str):
     here instead of failing the whole consensus round.
     """
     cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.split("```")[1] if "```" in cleaned[3:] else cleaned[3:]
+    if cleaned.startswith(FENCE):
+        cleaned = cleaned.split(FENCE)[1] if FENCE in cleaned[3:] else cleaned[3:]
         if cleaned.lower().startswith("json"):
             cleaned = cleaned[4:]
     start = cleaned.find("{")
@@ -233,6 +272,68 @@ def _as_bool(value):
             return True
         if lowered in ("false", "no", "n", "0", "not required", "optional"):
             return False
+    return None
+
+
+FINAL_SALE_SYNONYMS = {
+    "SAME": FINAL_SALE_SAME_DEADLINE,
+    "SAME_WINDOW": FINAL_SALE_SAME_DEADLINE,
+    "SAME_TIME_LIMIT": FINAL_SALE_SAME_DEADLINE,
+    "SAME_DEADLINE": FINAL_SALE_SAME_DEADLINE,
+    "SUBJECT_TO_DEADLINE": FINAL_SALE_SAME_DEADLINE,
+    "SUBJECT_TO_THE_DEADLINE": FINAL_SALE_SAME_DEADLINE,
+    "SUBJECT_TO_WINDOW": FINAL_SALE_SAME_DEADLINE,
+    "COUNTED_IN_WINDOW": FINAL_SALE_SAME_DEADLINE,
+    "COUNTED_IN_THE_WINDOW": FINAL_SALE_SAME_DEADLINE,
+    "IN_WINDOW": FINAL_SALE_SAME_DEADLINE,
+    "DEADLINE_APPLIES": FINAL_SALE_SAME_DEADLINE,
+    "NORMAL": FINAL_SALE_SAME_DEADLINE,
+    "EXEMPT": FINAL_SALE_EXEMPT,
+    "NO_DEADLINE": FINAL_SALE_EXEMPT,
+    "NO_TIME_LIMIT": FINAL_SALE_EXEMPT,
+    "NOT_COUNTED_IN_WINDOW": FINAL_SALE_EXEMPT,
+    "NOT_COUNTED_IN_THE_WINDOW": FINAL_SALE_EXEMPT,
+    "EXEMPT_FROM_WINDOW": FINAL_SALE_EXEMPT,
+    "EXEMPT_FROM_THE_DEADLINE": FINAL_SALE_EXEMPT,
+    "DEADLINE_DOES_NOT_APPLY": FINAL_SALE_EXEMPT,
+    "NOT_SUBJECT_TO_DEADLINE": FINAL_SALE_EXEMPT,
+    "NOT_SUBJECT_TO_THE_DEADLINE": FINAL_SALE_EXEMPT,
+    "OUTSIDE_WINDOW": FINAL_SALE_EXEMPT,
+    "PROHIBITED": FINAL_SALE_NOT_RETURNABLE,
+    "NOT_ALLOWED": FINAL_SALE_NOT_RETURNABLE,
+    "NOT_RETURNABLE": FINAL_SALE_NOT_RETURNABLE,
+    "FORBIDDEN": FINAL_SALE_NOT_RETURNABLE,
+    "BANNED": FINAL_SALE_NOT_RETURNABLE,
+    "NO_RETURNS": FINAL_SALE_NOT_RETURNABLE,
+    "DENIED": FINAL_SALE_NOT_RETURNABLE,
+    "NEVER": FINAL_SALE_NOT_RETURNABLE,
+    "UNKNOWN": FINAL_SALE_UNSTATED,
+    "UNCLEAR": FINAL_SALE_UNSTATED,
+    "NOT_STATED": FINAL_SALE_UNSTATED,
+    "UNSPECIFIED": FINAL_SALE_UNSTATED,
+    "ABSENT": FINAL_SALE_UNSTATED,
+    "NONE": FINAL_SALE_UNSTATED,
+}
+
+
+def _as_final_sale_rule(value):
+    """Map one model answer onto the four final-sale states, or None.
+
+    A boolean is refused on purpose. True used to mean "subject to the same deadline"
+    and false meant either "exempt from the deadline" or "not returnable at all", which
+    is the ambiguity this field exists to remove. Refusing the shorthand forces the
+    reader to state which of the two cases the document actually describes.
+    """
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    token = "_".join(value.strip().upper().replace("-", "_").replace("/", "_").split())
+    token = token.strip("\"'.!?,;:")
+    if token in FINAL_SALE_RULES:
+        return token
+    if token in FINAL_SALE_SYNONYMS:
+        return FINAL_SALE_SYNONYMS[token]
     return None
 
 
@@ -351,9 +452,13 @@ def _clean_interpretation(raw, document_text: str) -> str:
     proof_of_purchase = _as_bool(data.get("proof_of_purchase_required"))
     if proof_of_purchase is None:
         raise gl.vm.UserError("proof_of_purchase_required must be a boolean")
-    final_sale_counted = _as_bool(data.get("final_sale_counted_in_window"))
-    if final_sale_counted is None:
-        raise gl.vm.UserError("final_sale_counted_in_window must be a boolean")
+    final_sale_rule = _as_final_sale_rule(data.get("final_sale_rule"))
+    if final_sale_rule is None:
+        raise gl.vm.UserError(
+            "final_sale_rule must be one of SAME_DEADLINE, EXEMPT_FROM_DEADLINE, "
+            "NOT_RETURNABLE or UNSTATED, and the old boolean final_sale_counted_in_window "
+            "is no longer accepted"
+        )
 
     allowed_conditions = _as_enum_list(
         data.get("allowed_conditions"), CONDITIONS, CONDITION_SYNONYMS
@@ -370,7 +475,7 @@ def _clean_interpretation(raw, document_text: str) -> str:
         "window_days": window_days,
         "original_packaging_required": original_packaging,
         "proof_of_purchase_required": proof_of_purchase,
-        "final_sale_counted_in_window": final_sale_counted,
+        "final_sale_rule": final_sale_rule,
         "allowed_conditions": allowed_conditions,
     }
 
@@ -432,7 +537,7 @@ def _interpretation_agree(leader: dict, own: dict, document_text: str) -> bool:
         "window_days",
         "original_packaging_required",
         "proof_of_purchase_required",
-        "final_sale_counted_in_window",
+        "final_sale_rule",
         "allowed_conditions",
     ):
         if leader.get(field) != own.get(field):
@@ -594,7 +699,7 @@ Common fields, all required:
 - window_days: integer 0-365, the maximum number of days after delivery in which a return may be started
 - original_packaging_required: boolean, true only when unopened or factory-sealed packaging is required
 - proof_of_purchase_required: boolean, true when a receipt or order confirmation is required
-- final_sale_counted_in_window: boolean, true when final-sale items are subject to the same time limit; false when the document says they are not covered by the time limit or are not returnable at all
+- final_sale_rule: exactly one of "SAME_DEADLINE", "EXEMPT_FROM_DEADLINE", "NOT_RETURNABLE", "UNSTATED". Use "SAME_DEADLINE" when final-sale items can be returned and the ordinary time limit applies to them. Use "EXEMPT_FROM_DEADLINE" when final-sale items can still be returned but the time limit does not apply to them, for example "final-sale items are not covered by the 30-day limit" or "final-sale items may be returned at any time". Use "NOT_RETURNABLE" when the document says final-sale items cannot be returned at all, for example "all final-sale sales are final" or "no returns on final-sale items". Use "UNSTATED" when the document says nothing about final-sale items, or when its wording does not clearly settle which of the three cases applies. These are three different rules. Never report "NOT_RETURNABLE" because the time limit does not apply, and never report "EXEMPT_FROM_DEADLINE" for an item that cannot be returned.
 - allowed_conditions: non-empty subset of ["UNOPENED","OPENED","USED","DAMAGED"]; list only conditions the document actually permits
 
 REFUND_PERCENT must also return:
@@ -611,9 +716,10 @@ Reading rules:
 3. Condition: use "UNOPENED" only when unopened or sealed goods are required; add "OPENED" when opened but complete goods are accepted; use "USED" or "DAMAGED" only when the document permits them explicitly.
 4. Categories: put a category in excluded_categories only when the document names it, or an ordinary-language equivalent, as non-returnable. When the document lists non-returnable concrete items, map them with this rule: perishable goods, food, gift cards, vouchers, digital downloads and software licences map to "CONSUMABLE"; clothing and shoes map to "APPAREL"; devices, batteries and accessories map to "ELECTRONICS"; sofas, tables and beds map to "FURNITURE"; personalisation and made-to-order goods map to "CUSTOM". Every other ordinary durable good maps to "GENERAL".
 5. Quotes must be copied verbatim. Do not paraphrase, do not join separate sentences, do not add ellipses.
+6. Final sale: read the final-sale sentence on its own and ask which of the three cases it describes. A sentence that only removes the time limit keeps the item returnable, so it is EXEMPT_FROM_DEADLINE and not NOT_RETURNABLE. A sentence that removes the right to return is NOT_RETURNABLE even if it also mentions the time limit. When the document does not mention final sale at all, report UNSTATED rather than guessing.
 
 The top level object must carry "status". A conforming answer looks exactly like this one, with quotes copied from the document:
-{{"status":"INTERPRETED","mode":"REFUND_PERCENT","channels":["ONLINE","STORE"],"eligible_categories":["GENERAL","ELECTRONICS","APPAREL","FURNITURE"],"excluded_categories":["CONSUMABLE","CUSTOM"],"window_days":30,"original_packaging_required":true,"proof_of_purchase_required":true,"final_sale_counted_in_window":false,"allowed_conditions":["UNOPENED"],"refund_percent":85,"restocking_fee_percent":15,"window_quote":"exact quote","condition_quote":"exact quote","category_quote":"exact quote"}}
+{{"status":"INTERPRETED","mode":"REFUND_PERCENT","channels":["ONLINE","STORE"],"eligible_categories":["GENERAL","ELECTRONICS","APPAREL","FURNITURE"],"excluded_categories":["CONSUMABLE","CUSTOM"],"window_days":30,"original_packaging_required":true,"proof_of_purchase_required":true,"final_sale_rule":"EXEMPT_FROM_DEADLINE","allowed_conditions":["UNOPENED"],"refund_percent":85,"restocking_fee_percent":15,"window_quote":"exact quote","condition_quote":"exact quote","category_quote":"exact quote"}}
 
 Return JSON only, with no commentary.
 
@@ -831,11 +937,26 @@ POLICY>>>
             return deny("PROOF_OF_PURCHASE", "policy requires proof of purchase")
         if profile["original_packaging_required"] and not has_original_packaging:
             return deny("PACKAGING", "policy requires the original packaging")
-        if is_final_sale and not profile["final_sale_counted_in_window"]:
-            return deny("FINAL_SALE", "final-sale items are not returnable under this policy")
+        # Three distinct final-sale cases. They are separate branches on purpose:
+        # prohibiting the return and removing the deadline are different rules and a
+        # policy can state either one without stating the other.
+        rule = profile.get("final_sale_rule")
+        if rule not in FINAL_SALE_RULES:
+            rule = FINAL_SALE_UNSTATED
+        if is_final_sale:
+            if rule == FINAL_SALE_NOT_RETURNABLE:
+                return deny("FINAL_SALE", "final-sale items are not returnable under this policy")
+            if rule == FINAL_SALE_UNSTATED:
+                return (
+                    "UNCLEAR",
+                    0,
+                    "FINAL_SALE_UNDETERMINED",
+                    "policy does not settle whether final-sale items can be returned, so this claim is not decided",
+                )
         if condition not in profile["allowed_conditions"]:
             return deny("CONDITION", "item condition does not meet the policy requirement")
-        if days_since_delivery > profile["window_days"]:
+        deadline_applies = not (is_final_sale and rule == FINAL_SALE_EXEMPT)
+        if deadline_applies and days_since_delivery > profile["window_days"]:
             return deny("RETURN_WINDOW", "return started after the policy deadline")
         if profile["mode"] == MODE_SPECIAL_ORDER:
             return (
@@ -843,6 +964,13 @@ POLICY>>>
                 0,
                 "SPECIAL_ORDER",
                 "policy grants returns only under a merchant exception",
+            )
+        if is_final_sale and rule == FINAL_SALE_EXEMPT:
+            return (
+                "REFUND_APPROVED",
+                profile["refund_percent"],
+                "FINAL_SALE_EXEMPT",
+                "final-sale items are exempt from the deadline under this policy and the other requirements are met",
             )
         return (
             "REFUND_APPROVED",
