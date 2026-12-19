@@ -1,3 +1,4 @@
+tests/direct/test_return_window.py
 """Direct tests for ReturnWindow.
 
 Four blocks:
@@ -27,6 +28,7 @@ SOLUTION_URL = (
 POLICY_ID = "northline-2026"
 SDK_VERSION = "v0.2.16"
 CONTRACT = "contracts/return_window.py"
+FENCE = "`" * 3  # the contract spells its fence the same way
 
 INTERPRETED_PROFILE = {
     "status": "INTERPRETED",
@@ -37,7 +39,7 @@ INTERPRETED_PROFILE = {
     "window_days": 30,
     "original_packaging_required": True,
     "proof_of_purchase_required": True,
-    "final_sale_counted_in_window": False,
+    "final_sale_rule": "EXEMPT_FROM_DEADLINE",
     "allowed_conditions": ["UNOPENED"],
     "refund_percent": 85,
     "restocking_fee_percent": 15,
@@ -55,7 +57,7 @@ SPECIAL_ORDER_PROFILE = {
     "window_days": 30,
     "original_packaging_required": False,
     "proof_of_purchase_required": False,
-    "final_sale_counted_in_window": True,
+    "final_sale_rule": "SAME_DEADLINE",
     "allowed_conditions": ["OPENED", "UNOPENED"],
     "requirement_quote": "Final-sale items are not covered by the 30-day limit",
 }
@@ -216,6 +218,51 @@ def test_claim_facts_are_validated_before_storage(direct_deploy):
 
 
 # ---------------------------------------------------------------------------
+# 1b. the demo fixtures used for the on-chain regression claims
+#
+# Each fixture states the final-sale rule in one of the four ways the profile can
+# express, and each hash is pinned so the text a reviewer registers on chain is the
+# same text this repository ships. The rule that a fixture is expected to produce is
+# recorded beside it; interpretation itself is exercised with mocked model answers.
+# ---------------------------------------------------------------------------
+
+DEMO_FIXTURES = {
+    # final-sale items can be returned but the deadline does not apply to them
+    "northline_return_policy.txt": "39ca0c8d2e37660feb315cb9d6eb425903b04fdcaff20bb42e79fc4b1fd4b824",
+    # final-sale items cannot be returned at all
+    "final_sale_prohibited.txt": "b3a4bb41c636bc6febd1359ef241d78093d26389f1fe86442b54ddc5041e332c",
+    # final-sale items follow the ordinary deadline
+    "final_sale_same_deadline.txt": "d7c6a79db9f77d19d88c4e99702a6edac232b8aae3114bde35f68f90f4631e5c",
+    # the document never mentions final sale
+    "final_sale_unstated.txt": "eb381eb4926f026a6f61e1d0ed817edb9ac9bc04b211cff1017f3caec45a2792",
+}
+
+
+@pytest.mark.parametrize("name,expected_hash", sorted(DEMO_FIXTURES.items()))
+def test_demo_fixture_matches_its_pinned_hash(name, expected_hash):
+    text = (ROOT / "fixtures" / name).read_text(encoding="utf-8")
+    assert text.count("\n") <= 1, "a demo fixture is one line so it survives copy and paste"
+    assert hashlib.sha256(text.rstrip("\n").encode("utf-8")).hexdigest() == expected_hash
+
+
+@pytest.mark.parametrize("name,expected_hash", sorted(DEMO_FIXTURES.items()))
+def test_demo_fixture_registers_and_freezes(direct_deploy, name, expected_hash):
+    text = (ROOT / "fixtures" / name).read_text(encoding="utf-8")
+    contract = deploy(direct_deploy)
+
+    policy_id = "demo-" + name.replace(".txt", "").replace("_", "-")
+    contract.register_policy(
+        policy_id, "Fixture Merchant", "Pennsylvania, US", text, expected_hash
+    )
+
+    stored = json.loads(contract.get_policy(policy_id))
+    assert stored["policy"]["policy_sha256"] == expected_hash
+    assert stored["provenance"] == "FROZEN"
+    # the frozen form is the variant whose bytes matched the declared hash
+    assert contract.get_policy_text(policy_id) == text.rstrip("\n")
+
+
+# ---------------------------------------------------------------------------
 # 2. consensus interpretation
 # ---------------------------------------------------------------------------
 
@@ -307,7 +354,7 @@ def test_profile_without_status_or_inside_a_wrapper_is_accepted(direct_vm, direc
         {**INTERPRETED_PROFILE, "eligible_categories": ["general", "electronics"]},
         {**INTERPRETED_PROFILE, "window_days": "30 days"},
         {"status": "INTERPRETED", "profile": INTERPRETED_PROFILE},
-        "```json\n" + json.dumps(INTERPRETED_PROFILE) + "\n```",
+        FENCE + "json\n" + json.dumps(INTERPRETED_PROFILE) + "\n" + FENCE,
         "Here is the policy:\n" + json.dumps(INTERPRETED_PROFILE),
     ],
 )
@@ -436,7 +483,6 @@ def test_claim_one_day_late_is_denied(direct_vm, direct_deploy):
         ({"condition": "OPENED"}, "CONDITION"),
         ({"has_receipt": False}, "PROOF_OF_PURCHASE"),
         ({"has_original_packaging": False}, "PACKAGING"),
-        ({"is_final_sale": True}, "FINAL_SALE"),
     ],
 )
 def test_each_policy_clause_denies_independently(direct_vm, direct_deploy, overrides, decided_by):
@@ -446,6 +492,201 @@ def test_each_policy_clause_denies_independently(direct_vm, direct_deploy, overr
     result = claim(contract, f"claim-denied-{decided_by.lower()}", **overrides)
     assert result["outcome"] == "REFUND_DENIED"
     assert result["decided_by"] == decided_by
+
+
+# ---------------------------------------------------------------------------
+# 3a. regression: the final-sale rule is three cases, not one boolean
+#
+# The review of the first deployment reported that the interpretation prompt mapped
+# both "final-sale returns are forbidden" and "final-sale returns are exempt from the
+# deadline" onto the same false, and that _adjudicate then denied both. The profile now
+# carries final_sale_rule with four named states, and each state is asserted here.
+# ---------------------------------------------------------------------------
+
+
+def profile_with_rule(rule):
+    return {**INTERPRETED_PROFILE, "final_sale_rule": rule}
+
+
+def test_final_sale_prohibited_denies_a_final_sale_claim_at_any_distance(direct_vm, direct_deploy):
+    contract = deploy(direct_deploy)
+    activate(contract, direct_vm, profile=profile_with_rule("NOT_RETURNABLE"))
+
+    for claim_id, days in (("fs-prohibited-5", 5), ("fs-prohibited-200", 200)):
+        result = claim(contract, claim_id, is_final_sale=True, days_since_delivery=days)
+        assert result["outcome"] == "REFUND_DENIED"
+        assert result["decided_by"] == "FINAL_SALE"
+        assert result["refund_percent"] == 0
+
+    ordinary = claim(contract, "fs-prohibited-ordinary", days_since_delivery=10)
+    assert ordinary["outcome"] == "REFUND_APPROVED"
+
+
+def test_final_sale_same_deadline_keeps_the_normal_window(direct_vm, direct_deploy):
+    contract = deploy(direct_deploy)
+    activate(contract, direct_vm, profile=profile_with_rule("SAME_DEADLINE"))
+
+    inside = claim(contract, "fs-same-10", is_final_sale=True, days_since_delivery=10)
+    assert inside["outcome"] == "REFUND_APPROVED"
+    assert inside["decided_by"] == "RETURN_WINDOW"
+    assert inside["refund_percent"] == 85
+
+    late = claim(contract, "fs-same-45", is_final_sale=True, days_since_delivery=45)
+    assert late["outcome"] == "REFUND_DENIED"
+    assert late["decided_by"] == "RETURN_WINDOW"
+    assert late["refund_percent"] == 0
+
+
+def test_final_sale_exempt_from_deadline_allows_a_late_return(direct_vm, direct_deploy):
+    """The fixture says final-sale items are not covered by the 30 day limit.
+
+    That removes the deadline, it does not remove the right to return, so a late
+    final-sale return is approved instead of being denied as a prohibition.
+    """
+    contract = deploy(direct_deploy)
+    activate(contract, direct_vm)
+
+    result = claim(contract, "fs-exempt-200", is_final_sale=True, days_since_delivery=200)
+    assert result["outcome"] == "REFUND_APPROVED"
+    assert result["refund_percent"] == 85
+    assert result["decided_by"] == "FINAL_SALE_EXEMPT"
+
+    # the exemption covers the deadline only: the other clauses still deny
+    no_receipt = claim(
+        contract,
+        "fs-exempt-noreceipt",
+        is_final_sale=True,
+        days_since_delivery=200,
+        has_receipt=False,
+    )
+    assert no_receipt["outcome"] == "REFUND_DENIED"
+    assert no_receipt["decided_by"] == "PROOF_OF_PURCHASE"
+
+    opened = claim(
+        contract,
+        "fs-exempt-opened",
+        is_final_sale=True,
+        days_since_delivery=200,
+        condition="OPENED",
+    )
+    assert opened["outcome"] == "REFUND_DENIED"
+    assert opened["decided_by"] == "CONDITION"
+
+    late_ordinary = claim(contract, "fs-exempt-ordinary-late", days_since_delivery=45)
+    assert late_ordinary["outcome"] == "REFUND_DENIED"
+    assert late_ordinary["decided_by"] == "RETURN_WINDOW"
+
+
+def test_final_sale_unstated_makes_only_the_final_sale_claim_unclear(direct_vm, direct_deploy):
+    contract = deploy(direct_deploy)
+    activate(contract, direct_vm, profile=profile_with_rule("UNSTATED"))
+
+    result = claim(contract, "fs-unstated", is_final_sale=True, days_since_delivery=10)
+    assert result["outcome"] == "UNCLEAR"
+    assert result["decided_by"] == "FINAL_SALE_UNDETERMINED"
+    assert result["refund_percent"] == 0
+
+    ordinary = claim(contract, "fs-unstated-ordinary", days_since_delivery=10)
+    assert ordinary["outcome"] == "REFUND_APPROVED"
+
+
+def test_explain_claim_matches_check_claim_on_the_exempt_case(direct_vm, direct_deploy):
+    contract = deploy(direct_deploy)
+    activate(contract, direct_vm)
+
+    dry = json.loads(
+        contract.explain_claim(POLICY_ID, "ONLINE", "ELECTRONICS", 200, "UNOPENED", True, True, True)
+    )
+    assert dry["outcome"] == "REFUND_APPROVED"
+    assert dry["decided_by"] == "FINAL_SALE_EXEMPT"
+    assert dry["refund_percent"] == 85
+
+
+def test_final_sale_rule_is_stored_by_the_interpreter(direct_vm, direct_deploy):
+    contract = deploy(direct_deploy)
+    interpreted = activate(contract, direct_vm)
+
+    profile = json.loads(interpreted["profile"])
+    assert profile["final_sale_rule"] == "EXEMPT_FROM_DEADLINE"
+    assert "final_sale_counted_in_window" not in profile
+
+
+@pytest.mark.parametrize(
+    "answer,expected",
+    [
+        ("EXEMPT_FROM_DEADLINE", "EXEMPT_FROM_DEADLINE"),
+        ("no_deadline", "EXEMPT_FROM_DEADLINE"),
+        ("not subject to the deadline", "EXEMPT_FROM_DEADLINE"),
+        ("NOT_RETURNABLE", "NOT_RETURNABLE"),
+        ("prohibited", "NOT_RETURNABLE"),
+        ("SAME_DEADLINE", "SAME_DEADLINE"),
+        ("counted in window", "SAME_DEADLINE"),
+        ("UNSTATED", "UNSTATED"),
+        ("not stated", "UNSTATED"),
+    ],
+)
+def test_final_sale_rule_accepts_the_named_states_and_common_phrasings(
+    direct_vm, direct_deploy, answer, expected
+):
+    contract = deploy(direct_deploy)
+    register(contract)
+    direct_vm.mock_llm(r".*", json.dumps({**INTERPRETED_PROFILE, "final_sale_rule": answer}))
+
+    profile = json.loads(json.loads(contract.interpret_policy(POLICY_ID))["profile"])
+    assert profile["final_sale_rule"] == expected
+
+
+@pytest.mark.parametrize("answer", [False, True, "maybe", "partly exempt", None, ["EXEMPT"]])
+def test_final_sale_rule_refuses_a_boolean_or_a_token_outside_the_schema(
+    direct_vm, direct_deploy, answer
+):
+    payload = {k: v for k, v in INTERPRETED_PROFILE.items() if k != "final_sale_rule"}
+    payload["final_sale_rule"] = answer
+
+    contract = deploy(direct_deploy)
+    register(contract)
+    direct_vm.mock_llm(r".*", json.dumps(payload))
+
+    with pytest.raises(Exception, match="final_sale_rule must be one of"):
+        contract.interpret_policy(POLICY_ID)
+
+    assert json.loads(contract.get_policy(POLICY_ID))["reading"] == ""
+
+
+def test_the_old_boolean_field_is_no_longer_accepted(direct_vm, direct_deploy):
+    legacy = {k: v for k, v in INTERPRETED_PROFILE.items() if k != "final_sale_rule"}
+    legacy["final_sale_counted_in_window"] = False
+
+    contract = deploy(direct_deploy)
+    register(contract)
+    direct_vm.mock_llm(r".*", json.dumps(legacy))
+
+    with pytest.raises(Exception, match="final_sale_rule must be one of"):
+        contract.interpret_policy(POLICY_ID)
+
+
+def test_validator_rejects_a_leader_that_confuses_exemption_with_prohibition(
+    direct_vm, direct_deploy
+):
+    """The exact defect the review reported: those two readings must not compare equal."""
+    contract = deploy(direct_deploy)
+    activate(contract, direct_vm)
+
+    direct_vm.clear_mocks()
+    direct_vm.mock_llm(
+        r".*", json.dumps({**INTERPRETED_PROFILE, "final_sale_rule": "NOT_RETURNABLE"})
+    )
+    assert direct_vm.run_validator() is False
+
+    direct_vm.clear_mocks()
+    direct_vm.mock_llm(
+        r".*", json.dumps({**INTERPRETED_PROFILE, "final_sale_rule": "SAME_DEADLINE"})
+    )
+    assert direct_vm.run_validator() is False
+
+    direct_vm.clear_mocks()
+    direct_vm.mock_llm(r".*", json.dumps(INTERPRETED_PROFILE))
+    assert direct_vm.run_validator() is True
 
 
 def test_duplicate_claim_id_is_rejected(direct_vm, direct_deploy):
