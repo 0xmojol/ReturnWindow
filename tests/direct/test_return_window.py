@@ -1,4 +1,3 @@
-tests/direct/test_return_window.py
 """Direct tests for ReturnWindow.
 
 Four blocks:
